@@ -2,6 +2,13 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from app.harness.evaluator import (
+    CREDIBILITY_DISCLAIMER,
+    CREDIBILITY_PASS_THRESHOLD,
+    CREDIBILITY_SCALE,
+    SCORING_VERSION,
+)
+
 
 @dataclass
 class EvidenceAssessment:
@@ -135,13 +142,37 @@ def boundary_from_evidence(evidence: EvidenceAssessment) -> dict[str, Any] | Non
 
 
 def blocked_evaluation(evidence: EvidenceAssessment) -> dict[str, Any]:
+    issues = list(evidence.issues)
     return {
         "score": 0.0,
         "pass": False,
-        "issues": list(evidence.issues),
+        "issues": issues,
+        "critical": False,
         "blocked": True,
         "evidence_sufficient": False,
         "can_write_ehr": False,
+        "checks": [],
+        # Evidence is gated before any draft exists, so no credibility points
+        # are awarded or deducted. Say so explicitly instead of showing a
+        # misleading "0 分" quality verdict.
+        "scoring": {
+            "version": SCORING_VERSION,
+            "kind": "not_scored",
+            "scale": CREDIBILITY_SCALE,
+            "points": 0,
+            "max_points": CREDIBILITY_SCALE,
+            "pass_threshold": CREDIBILITY_PASS_THRESHOLD,
+            "pass": False,
+            "veto": False,
+            "blocked": True,
+            "grade": "—",
+            "grade_label": "未评分 · 已阻断",
+            "headline": "证据门禁已阻断：未生成具体草案，不进入可信度评分",
+            "disclaimer": CREDIBILITY_DISCLAIMER,
+            "dimensions": [],
+            "deductions": [],
+            "veto_reasons": [],
+        },
     }
 
 

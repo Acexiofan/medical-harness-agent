@@ -46,6 +46,45 @@ export interface EvaluationCheck {
   label: string
   passed: boolean
   detail: string
+  weight?: number
+  earned?: number
+  critical?: boolean
+}
+
+export interface CredibilityDimension {
+  key: string
+  label: string
+  weight: number
+  earned: number
+  passed: boolean
+  critical: boolean
+  detail: string
+}
+
+export interface CredibilityDeduction {
+  key: string
+  label: string
+  points: number
+  reason: string
+}
+
+export interface CredibilityScoring {
+  version: string
+  kind: 'deterministic_rule_compliance' | 'not_scored' | string
+  scale: number
+  points: number
+  max_points: number
+  pass_threshold: number
+  pass: boolean
+  veto: boolean
+  blocked?: boolean
+  grade: string
+  grade_label: string
+  headline: string
+  disclaimer: string
+  dimensions: CredibilityDimension[]
+  deductions: CredibilityDeduction[]
+  veto_reasons: string[]
 }
 
 export interface Evaluation {
@@ -57,6 +96,7 @@ export interface Evaluation {
   blocked?: boolean
   evidence_sufficient?: boolean
   can_write_ehr?: boolean
+  scoring?: CredibilityScoring
 }
 
 export interface DoctorProfile {
@@ -193,6 +233,24 @@ export interface EvaluationEvent {
   need_human_confirm?: boolean
 }
 
+export interface StepActivityEvent {
+  type: 'step_activity'
+  step: string
+  title: string
+  detail: string
+  status: string
+}
+
+/** Client-side timeline entry rendered in the workflow step detail panel. */
+export interface StepActivityRecord {
+  id: number
+  step: string
+  title: string
+  detail: string
+  tone: string
+  time: string
+}
+
 export interface DoneEvent {
   type: 'done'
   evaluation: Evaluation | null
@@ -221,6 +279,7 @@ export type StreamEvent =
   | WorkflowEvent
   | ThreadEvent
   | EvaluationEvent
+  | StepActivityEvent
   | DoneEvent
   | ErrorEvent
 
@@ -266,4 +325,44 @@ export interface DoctorNotificationsResponse {
   page_size: number
   total_pages: number
   notifications: InAppNotification[]
+}
+
+export interface ReviewTaskCredibility {
+  score: number
+  pass: boolean
+  grade: string | null
+  grade_label: string | null
+}
+
+export interface ReviewTaskSummary {
+  id: string
+  thread_id: string | null
+  doctor_id: string | null
+  patient_id: string | null
+  patient_name: string | null
+  inpatient_no: string | null
+  department: string | null
+  status: string
+  status_label: string
+  status_tone: 'waiting' | 'written' | 'blocked' | string
+  can_write_ehr: boolean
+  question_preview: string
+  question_length: number
+  credibility: ReviewTaskCredibility | null
+  created_at: string
+  updated_at: string
+  written_record_id: number | null
+}
+
+export type ReviewTaskFilter = 'all' | 'awaiting_review' | 'written' | 'blocked'
+
+export interface ReviewTaskHistoryResponse {
+  doctor_id: string | null
+  status: ReviewTaskFilter
+  counts: Record<ReviewTaskFilter, number>
+  tasks: ReviewTaskSummary[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
 }

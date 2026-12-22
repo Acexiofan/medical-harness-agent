@@ -394,6 +394,130 @@ def get_doctor_notification_counts(doctor_id: str) -> dict[str, int]:
     return {"total_count": total, "unread_count": unread, "read_count": total - unread}
 
 
+REVIEW_TASK_STATUS_META: dict[str, tuple[str, str]] = {
+    "awaiting_review": ("等待医生审核", "waiting"),
+    "writing": ("正在写入病历", "waiting"),
+    "written": ("已写入病历", "written"),
+    "blocked_by_evidence": ("证据不足 · 已阻断", "blocked"),
+    "blocked_by_evaluation": ("评估未通过 · 已阻断", "blocked"),
+}
+REVIEW_TASK_FILTERS = ("all", "awaiting_review", "written", "blocked")
+
+
+def _task_filter_bucket(status: str) -> str:
+    if status == "written":
+        return "written"
+    if status.startswith("blocked"):
+        return "blocked"
+    return "awaiting_review"
+
+
+def _preview(text: str, limit: int = 120) -> str:
+    compact = " ".join(str(text or "").split())
+    return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
+def list_review_tasks(
+    doctor_id: str | None = None,
+    status: str = "all",
+    page: int = 1,
+    page_size: int = 5,
+) -> dict[str, Any]:
+    """Server-side paginated review-task ledger (including blocked attempts)."""
+    ensure_workflow_schema()
+    clauses: list[str] = []
+    params: list[Any] = []
+    if doctor_id:
+        clauses.append("t.doctor_id = ?")
+        params.append(doctor_id)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    with _connection() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT t.id, t.thread_id, t.doctor_id, t.patient_id, t.question, t.status,
+                   t.can_write_ehr, t.evaluation_json, t.created_at, t.updated_at,
+                   t.written_record_id, p.name AS patient_name,
+                   p.inpatient_no AS inpatient_no, p.department AS department
+            FROM review_tasks t
+            LEFT JOIN patients p ON p.patient_id = t.patient_id
+            {where}
+            ORDER BY t.created_at DESC, t.rowid DESC
+            """,  # noqa: S608
+            params,
+        ).fetchall()
+
+    counts = {"all": 0, "awaiting_review": 0, "written": 0, "blocked": 0}
+    buckets: list[str] = []
+    for row in rows:
+        bucket = _task_filter_bucket(str(row["status"]))
+        buckets.append(bucket)
+        counts["all"] += 1
+        counts[bucket] += 1
+    selected = [
+        row for row, bucket in zip(rows, buckets) if status == "all" or bucket == status
+    ]
+    total = len(selected)
+    total_pages = max(1, math.ceil(total / page_size))
+    page = min(max(1, page), total_pages)
+    start = (page - 1) * page_size
+
+    tasks: list[dict[str, Any]] = []
+    for row in selected[start : start + page_size]:
+        task = dict(row)
+        try:
+            evaluation = json.loads(task.pop("evaluation_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            evaluation = {}
+        status_value = str(task["status"])
+        status_label, status_tone = REVIEW_TASK_STATUS_META.get(
+            status_value, (status_value, "waiting")
+        )
+        scoring = evaluation.get("scoring") or {}
+        not_scored = scoring.get("kind") == "not_scored" or (
+            evaluation.get("blocked") and not scoring
+        )
+        credibility = None
+        if not not_scored:
+            credibility = {
+                "score": int(round(float(evaluation.get("score") or 0) * 100)),
+                "pass": bool(evaluation.get("pass")),
+                "grade": scoring.get("grade"),
+                "grade_label": scoring.get("grade_label"),
+            }
+        question = str(task.pop("question") or "")
+        tasks.append(
+            {
+                "id": task["id"],
+                "thread_id": task["thread_id"],
+                "doctor_id": task["doctor_id"],
+                "patient_id": task["patient_id"],
+                "patient_name": task["patient_name"],
+                "inpatient_no": task["inpatient_no"],
+                "department": task["department"],
+                "status": status_value,
+                "status_label": status_label,
+                "status_tone": status_tone,
+                "can_write_ehr": bool(task["can_write_ehr"]),
+                "question_preview": _preview(question),
+                "question_length": len(question.strip()),
+                "credibility": credibility,
+                "created_at": task["created_at"],
+                "updated_at": task["updated_at"],
+                "written_record_id": task["written_record_id"],
+            }
+        )
+    return {
+        "doctor_id": doctor_id,
+        "status": status,
+        "counts": counts,
+        "tasks": tasks,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
 def mark_doctor_notification_read(doctor_id: str, notification_id: int) -> int:
     ensure_workflow_schema()
     with _connection() as conn:

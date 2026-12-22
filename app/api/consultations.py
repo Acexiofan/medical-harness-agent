@@ -79,7 +79,7 @@ def create_consultation(req: ChatRequest) -> dict:
     },
 )
 def create_consultation_stream(req: ChatRequest) -> StreamingResponse:
-    """SSE 事件：workflow / thread / status / delta / reset / tool_start / tool_end / evaluation / done / error。"""
+    """SSE 事件：workflow / thread / status / delta / reset / tool_start / tool_end / step_activity / evaluation / done / error。"""
     return StreamingResponse(
         _event_stream(
             req.question,

@@ -32,6 +32,7 @@ import type {
   Patient,
   ReportState,
   ReviewIntent,
+  StepActivityRecord,
   StreamEvent,
   ThreadHistoryItem,
   ToolStep,
@@ -40,6 +41,7 @@ import type {
 import { formatPatientLabel } from '../utils/format'
 import ConfirmDiagnosisModal from './ConfirmDiagnosisModal.vue'
 import ReportPanel from './ReportPanel.vue'
+import TaskHistory from './TaskHistory.vue'
 import TaskCompletionCard from './TaskCompletionCard.vue'
 
 const MAX_QUESTION_LENGTH = 4000
@@ -49,6 +51,14 @@ const promptChips = [
   '请说明建议补充的检查项目及理由',
   '请重点提示用药禁忌与随访要点',
 ]
+
+const NOTIFY_STATUS_TEXT: Record<string, string> = {
+  sent: '已送达',
+  not_configured: '渠道未配置 · 未发送',
+  unavailable: '渠道不可用 · 未发送',
+  failed: '发送失败',
+  not_requested: '未选择',
+}
 
 const DEFAULT_WORKFLOW_STEPS: WorkflowStep[] = [
   { key: 'intake', label: '接收医生输入', status: 'pending' },
@@ -109,9 +119,12 @@ const modalOpen = ref(false)
 const threadId = ref<string | null>(null)
 const contextHistory = ref<ThreadHistoryItem[]>([])
 const submittedQuestion = ref('')
+const stepActivities = ref<StepActivityRecord[]>([])
+const historyRefreshKey = ref(0)
 
 let abortController: AbortController | null = null
 let runToken = 0
+let activitySequence = 0
 
 const isStreaming = computed(() => reportState.value === 'streaming')
 const canConfirm = computed(
@@ -159,6 +172,19 @@ function clearReport() {
   workflowSteps.value = createInitialWorkflow()
   reportPatientId.value = null
   modalOpen.value = false
+  stepActivities.value = []
+}
+
+function appendActivity(step: string, title: string, detail = '', tone = 'info') {
+  activitySequence += 1
+  stepActivities.value.push({
+    id: activitySequence,
+    step,
+    title,
+    detail,
+    tone,
+    time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+  })
 }
 
 function resetReport() {
@@ -288,6 +314,9 @@ function handleStreamEvent(event: StreamEvent) {
     case 'evaluation':
       evaluation.value = event.evaluation
       break
+    case 'step_activity':
+      appendActivity(event.step, event.title, event.detail ?? '', event.status || 'info')
+      break
     case 'done':
       evaluation.value = event.evaluation
       needHumanConfirm.value = event.need_human_confirm
@@ -301,6 +330,7 @@ function handleStreamEvent(event: StreamEvent) {
         threadId.value = event.thread_id
         persistThread()
       }
+      if (event.task_id) historyRefreshKey.value += 1
       // Only passed turns become memory. Blocked attempts are excluded both in
       // the backend history query and in the local conversation counter.
       if (event.can_write_ehr && submittedQuestion.value) {
@@ -317,6 +347,12 @@ function handleStreamEvent(event: StreamEvent) {
             ['human_review', 'ehr_write', 'notify'].includes(step.key)
               ? { ...step, status: 'skipped' }
               : step,
+          )
+          appendActivity(
+            'human_review',
+            '仅生成参考草案',
+            '本次任务选择了“仅生成参考草案，不入病历”：不进入人工审核，不写入病历，也不发送审核通知',
+            'info',
           )
         }
       }
@@ -354,6 +390,7 @@ async function submit() {
   completion.value = null
   workflowSteps.value = createInitialWorkflow()
   tools.value = []
+  stepActivities.value = []
   errorMessage.value = ''
   cancelNotice.value = ''
   statusMessage.value = '正在连接临床助手…'
@@ -379,10 +416,14 @@ async function submit() {
       reportState.value = 'cancelled'
       statusMessage.value = ''
       cancelNotice.value = '本次生成已停止，您可以调整问题后重新发起问诊。'
+      const activeStep = workflowSteps.value.find((step) => step.status === 'active')
+      if (activeStep) appendActivity(activeStep.key, '医生已停止生成', cancelNotice.value, 'warning')
     } else {
       reportState.value = 'error'
       statusMessage.value = ''
       errorMessage.value = getErrorMessage(error, '生成失败，请稍后重试。')
+      const activeStep = workflowSteps.value.find((step) => step.status === 'active')
+      if (activeStep) appendActivity(activeStep.key, '生成中断', errorMessage.value, 'warning')
     }
   } finally {
     if (token === runToken) {
@@ -430,6 +471,38 @@ function onSaved(response: ConfirmDiagnosisResponse) {
     if (step.key === 'notify') return { ...step, status: notifyStatus }
     return step
   })
+  const reviewer = response.reviewer || props.doctor?.name || '当前医生'
+  const recordId = response.writer_result?.record_id
+  const savedPatient = response.patient ?? evidence.value?.patient ?? props.patient
+  const savedPatientLabel = formatPatientLabel(savedPatient) || response.patient_id || '患者'
+  appendActivity('human_review', '医生已确认审核稿', `由 ${reviewer} 完成最终人工审核并确认提交`, 'done')
+  appendActivity(
+    'ehr_write',
+    '电子病历写入成功',
+    `已写入诊断记录${recordId ? ` #${recordId}` : ''}；患者：${savedPatientLabel}；确认医生：${reviewer}`,
+    'done',
+  )
+  const requested = (response.notifications ?? []).filter((item) => item.requested)
+  if (requested.length === 0) {
+    appendActivity(
+      'notify',
+      '未选择额外审核通知',
+      '本次审核未勾选医生邮箱或站内消息，不发送审核通知；病历已正常写入',
+      'info',
+    )
+  } else {
+    for (const item of requested) {
+      const channel = item.channel === 'email' ? '医生邮箱' : item.channel === 'in_app' ? '站内消息' : item.channel
+      const statusText = NOTIFY_STATUS_TEXT[item.status] ?? item.status
+      appendActivity(
+        'notify',
+        `审核通知 · ${channel} · ${statusText}`,
+        [item.recipient ? `接收方：${item.recipient}` : '', item.message].filter(Boolean).join('；'),
+        item.status === 'sent' ? 'done' : 'warning',
+      )
+    }
+  }
+  historyRefreshKey.value += 1
   emit('saved', response)
 }
 
@@ -638,6 +711,7 @@ onBeforeUnmount(() => {
           :review-intent="reviewIntent"
           :patient-label="selectedPatientLabel"
           :evidence="evidence"
+          :step-activities="stepActivities"
           @stop="stopGeneration"
           @retry="submit"
           @confirm="openConfirm"
@@ -650,6 +724,8 @@ onBeforeUnmount(() => {
         />
       </div>
     </div>
+
+    <TaskHistory :doctor="doctor" :refresh-key="historyRefreshKey" />
 
     <ConfirmDiagnosisModal
       :open="modalOpen"

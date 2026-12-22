@@ -1,12 +1,13 @@
 import json
 import logging
+import re
 import uuid
 from collections.abc import Iterator
 from functools import lru_cache
 from typing import Any
 
 from app.core.llm_adapter import LLMAdapter, LLMConfigurationError
-from app.harness.evaluator import MedicalEvaluator
+from app.harness.evaluator import REQUIRED_SECTIONS, MedicalEvaluator
 from app.plugins.medical_rag import MedicalRAGPlugin, informative_terms
 from app.plugins.patient_db import PatientDBPlugin
 from app.services.evidence_gate import (
@@ -195,6 +196,44 @@ def _workflow(tracker: WorkflowTracker) -> dict[str, Any]:
     return {"type": "workflow", "steps": tracker.snapshot()}
 
 
+def _activity(step: str, title: str, detail: str = "", status: str = "info") -> dict[str, Any]:
+    """One human-readable entry for a workflow step's execution detail panel."""
+    return {
+        "type": "step_activity",
+        "step": step,
+        "title": title,
+        "detail": detail,
+        "status": status,
+    }
+
+
+def _clip(text: Any, limit: int = 420) -> str:
+    compact = " ".join(str(text or "").split())
+    return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
+def _result_tone(status: Any) -> str:
+    if status == "success":
+        return "done"
+    if status == "not_found":
+        return "blocked"
+    if status == "error":
+        return "warning"
+    return "info"
+
+
+def _source_titles_from_results(results: Any) -> list[str]:
+    titles: list[str] = []
+    if not isinstance(results, list):
+        return titles
+    for document in results:
+        match = re.search(r"【([^】]+)】", str(document))
+        title = match.group(1).strip() if match else ""
+        if title and title not in titles:
+            titles.append(title)
+    return titles
+
+
 def _tool_summary(name: str, result: Any) -> str:
     if not isinstance(result, dict):
         return "工具已返回结果"
@@ -274,13 +313,38 @@ def _execute_tools(
             }
         )
         observations.append((name, result))
+        status_value = (
+            result.get("status", "success") if isinstance(result, dict) else "success"
+        )
+        summary = _tool_summary(name, result)
         yield {
             "type": "tool_end",
             "name": name,
             "label": label,
-            "status": result.get("status", "success") if isinstance(result, dict) else "success",
-            "summary": _tool_summary(name, result),
+            "status": status_value,
+            "summary": summary,
         }
+        tone = _result_tone(status_value)
+        if name == "search_medical_knowledge":
+            query = _clip(arguments.get("query") or "", 240)
+            results = result.get("results") if isinstance(result, dict) else []
+            titles = _source_titles_from_results(results)
+            pieces: list[str] = []
+            if query:
+                pieces.append(f"检索词：「{query}」")
+            pieces.append(summary)
+            if titles:
+                pieces.append("命中来源：" + "、".join(f"《{title}》" for title in titles))
+            yield _activity(
+                "retrieve_evidence", "检索医学指南", "；".join(pieces), tone
+            )
+        elif name == VERIFY_PATIENT_TOOL:
+            yield _activity(
+                "verify_patient",
+                "模型调用患者档案核验",
+                f"调用参数：{_clip(json.dumps(arguments, ensure_ascii=False), 200)}；结果：{summary}",
+                tone,
+            )
 
 
 def _split_boundary_text(text: str, size: int = 56) -> Iterator[str]:
@@ -468,6 +532,17 @@ def stream_consultation(
         tracker.set("intake", "done")
         tracker.set("verify_patient", "active")
         yield _workflow(tracker)
+        yield _activity(
+            "intake",
+            "收到医生问诊问题",
+            f"共 {len(question)} 个字符；"
+            + (
+                f"同一医患会话，承接 {len(history)} 轮已通过对话"
+                if history
+                else "新建会话，未承接历史对话"
+            ),
+            "done",
+        )
 
         bound_patient = get_patient(patient_id) if patient_id else None
         # The verification step is orchestration-owned: it must be visible even
@@ -503,6 +578,28 @@ def stream_consultation(
             "status": verification_result["status"],
             "summary": verification_summary,
         }
+        if bound_patient is not None:
+            yield _activity(
+                "verify_patient",
+                "读取已选患者档案",
+                f"已绑定患者 {bound_patient.get('patient_id')}（来自当前选择），"
+                "系统以该档案作为本次任务的唯一患者对象",
+                "done",
+            )
+            yield _activity(
+                "verify_patient",
+                "档案核验通过",
+                f"{verification_summary}；过敏史：{bound_patient.get('allergy') or '未记录'}；"
+                f"当前用药：{bound_patient.get('medication') or '未记录'}",
+                "done",
+            )
+        else:
+            yield _activity(
+                "verify_patient",
+                "未选择患者档案",
+                f"{verification_summary}；无法将建议绑定到具体患者，门禁将阻断个体化建议",
+                "blocked",
+            )
         observations: list[tuple[str, Any]] = [
             (VERIFY_PATIENT_TOOL, verification_result)
         ]
@@ -576,26 +673,67 @@ def stream_consultation(
                         result = {"status": "error", "results": []}
                 _append_context_rag_exchange(messages, contextual_query, result)
                 observations.append(("search_medical_knowledge", result))
+                contextual_status = (
+                    result.get("status", "success") if isinstance(result, dict) else "success"
+                )
+                contextual_summary = _tool_summary("search_medical_knowledge", result)
                 yield {
                     "type": "tool_end",
                     "name": "search_medical_knowledge",
                     "label": label,
-                    "status": result.get("status", "success")
-                    if isinstance(result, dict)
-                    else "success",
-                    "summary": _tool_summary("search_medical_knowledge", result),
+                    "status": contextual_status,
+                    "summary": contextual_summary,
                 }
+                contextual_titles = _source_titles_from_results(
+                    result.get("results") if isinstance(result, dict) else []
+                )
+                yield _activity(
+                    "retrieve_evidence",
+                    "结合上文补全检索",
+                    "追问缺少独立检索词，已将最近已通过对话与本次追问合并后重新检索："
+                    f"「{_clip(contextual_query, 260)}」；{contextual_summary}"
+                    + (
+                        "；命中来源：" + "、".join(f"《{title}》" for title in contextual_titles)
+                        if contextual_titles
+                        else ""
+                    ),
+                    _result_tone(contextual_status),
+                )
 
         evidence = assess_evidence(observations, bound_patient)
         tracker.set("verify_patient", "done" if evidence.patient_verified else "blocked")
         tracker.set("retrieve_evidence", "done" if evidence.knowledge_hits > 0 else "blocked")
         yield _workflow(tracker)
+        if evidence.knowledge_hits > 0:
+            source_text = "、".join(f"《{title}》" for title in evidence.sources)
+            yield _activity(
+                "retrieve_evidence",
+                "汇总本次可引用依据",
+                f"共命中 {evidence.knowledge_hits} 条可引用依据"
+                + (f"，来源：{source_text}" if source_text else ""),
+                "done",
+            )
+        else:
+            yield _activity(
+                "retrieve_evidence",
+                "证据汇总",
+                "本次任务没有检索到可引用的知识库依据，进入证据门禁判定",
+                "blocked",
+            )
 
         tracker.set("boundary_gate", "active")
         yield _workflow(tracker)
         if not evidence.sufficient:
             tracker.set("boundary_gate", "blocked")
+            for downstream in ("generation", "evaluation", "human_review", "ehr_write", "notify"):
+                tracker.set(downstream, "skipped")
             yield _workflow(tracker)
+            yield _activity(
+                "boundary_gate",
+                "证据与安全边界检查未通过",
+                "；".join(evidence.issues) + "。已阻止生成具体临床建议，后续步骤不再执行",
+                "blocked",
+            )
             answer = build_boundary_answer(evidence)
             boundary = boundary_from_evidence(evidence)
             evaluation = blocked_evaluation(evidence)
@@ -632,8 +770,22 @@ def stream_consultation(
             return
 
         tracker.set("boundary_gate", "done")
+        yield _activity(
+            "boundary_gate",
+            "证据与安全边界检查通过",
+            f"患者身份已核验；知识库命中 {evidence.knowledge_hits} 条可引用依据"
+            + ("，来源：" + "、".join(f"《{title}》" for title in evidence.sources) if evidence.sources else "")
+            + "；允许进入受约束生成",
+            "done",
+        )
         tracker.set("generation", "active")
         yield _workflow(tracker)
+        yield _activity(
+            "generation",
+            "开始受约束生成",
+            "证据门禁已通过；仅使用本次工具返回的患者档案与知识库原文，按四段式结构生成待审核草案",
+            "active",
+        )
         yield _status("generating", "证据核验通过，正在生成受约束的诊断建议草案…")
 
         final_tool_calls: dict[int, dict[str, str]] = {}
@@ -658,7 +810,21 @@ def stream_consultation(
         tracker.set("generation", "done")
         tracker.set("evaluation", "active")
         yield _workflow(tracker)
+        present_sections = [name for name in REQUIRED_SECTIONS if name in answer]
+        yield _activity(
+            "generation",
+            "草案生成完成",
+            f"已输出 {len(answer)} 个字符；识别到章节：{'、'.join(present_sections) or '未识别到标准章节'}；草案尚未写入病历",
+            "done",
+        )
         yield _status("evaluating", "正在进行质量与安全评估…")
+        yield _activity(
+            "evaluation",
+            "开始逐项规则校验",
+            "患者身份与档案一致 · 四段式病历结构完整 · 指南依据可追溯 · 过敏与用药禁忌 · 写入权限边界；"
+            "每项按权重计分，关键安全项未通过一票否决",
+            "active",
+        )
         tool_results = [result for _, result in observations]
         evaluation = MedicalEvaluator.evaluate(
             question,
@@ -671,6 +837,13 @@ def stream_consultation(
         evaluation["blocked"] = False
         can_write_ehr = bool(evaluation.get("pass"))
         evaluation["can_write_ehr"] = can_write_ehr
+        scoring = evaluation.get("scoring") or {}
+        checks = evaluation.get("checks") or []
+        passed_count = sum(1 for check in checks if check.get("passed"))
+        points = scoring.get("points", int(round(float(evaluation.get("score", 0)) * 100)))
+        max_points = scoring.get("max_points", 100)
+        grade = scoring.get("grade", "—")
+        grade_label = scoring.get("grade_label", "")
 
         if can_write_ehr:
             tracker.set("evaluation", "done")
@@ -678,8 +851,22 @@ def stream_consultation(
             boundary = None
             need_human_confirm = True
             task_status = "awaiting_review"
+            yield _activity(
+                "evaluation",
+                f"可信度评分 {points} / {max_points} 分 · {grade} 级 {grade_label}".strip(),
+                f"{passed_count} / {len(checks)} 项规则通过；{scoring.get('headline', '')}",
+                "done",
+            )
+            yield _activity(
+                "human_review",
+                "等待医生审核确认",
+                "临床建议草案已生成但尚未写入病历；需由当前医生核对患者身份、证据与建议内容后最终确认",
+                "active",
+            )
         else:
             tracker.set("evaluation", "blocked")
+            for downstream in ("human_review", "ehr_write", "notify"):
+                tracker.set(downstream, "skipped")
             boundary = {
                 "code": "evaluation_failed",
                 "title": "质量与安全评估未通过",
@@ -688,6 +875,20 @@ def stream_consultation(
             }
             need_human_confirm = False
             task_status = "blocked_by_evaluation"
+            yield _activity(
+                "evaluation",
+                "质量与安全评估未通过",
+                f"未通过 {len(checks) - passed_count} / {len(checks)} 项规则；"
+                + "；".join(evaluation.get("issues") or [])
+                + "。已阻止进入人工审核与病历写入",
+                "blocked",
+            )
+            yield _activity(
+                "evaluation",
+                f"可信度评分 {points} / {max_points} 分 · {grade} 级 {grade_label}".strip(),
+                scoring.get("headline", ""),
+                "blocked",
+            )
         yield _workflow(tracker)
         yield {
             "type": "evaluation",

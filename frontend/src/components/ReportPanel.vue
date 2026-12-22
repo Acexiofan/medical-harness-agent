@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   Check,
+  ChevronDown,
   CircleAlert,
   CircleCheck,
   ClipboardCheck,
@@ -13,6 +14,7 @@ import {
   Stethoscope,
   TriangleAlert,
   Workflow,
+  X,
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
@@ -22,11 +24,13 @@ import type {
   EvidenceAssessment,
   ReportState,
   ReviewIntent,
+  StepActivityRecord,
   ToolStep,
   WorkflowStep,
 } from '../types'
 import { renderMarkdown } from '../utils/markdown'
 import EvaluationCard from './EvaluationCard.vue'
+import PaginationBar from './PaginationBar.vue'
 import SafetyBoundaryCard from './SafetyBoundaryCard.vue'
 
 const props = withDefaults(
@@ -44,6 +48,7 @@ const props = withDefaults(
     reviewIntent?: ReviewIntent
     patientLabel?: string
     evidence?: EvidenceAssessment | null
+    stepActivities?: StepActivityRecord[]
   }>(),
   {
     statusMessage: '',
@@ -57,6 +62,7 @@ const props = withDefaults(
     reviewIntent: 'review',
     patientLabel: '',
     evidence: null,
+    stepActivities: () => [],
   },
 )
 
@@ -68,8 +74,33 @@ const emit = defineEmits<{
 
 const bodyRef = ref<HTMLElement | null>(null)
 const copied = ref(false)
+const selectedStepKey = ref<string | null>(null)
+const activityPage = ref(1)
+const ACTIVITY_PAGE_SIZE = 2
 let copyTimer: number | undefined
 let stickToBottom = true
+
+const STEP_PURPOSE: Record<string, string> = {
+  intake: '接收并记录本次问诊问题、当前医生与患者绑定情况，以及会话上下文（是否承接已通过的既往轮次）。',
+  verify_patient: '以当前选择的患者档案为唯一对象核验身份，并读取过敏史、诊断与当前用药，供后续生成与评估使用。',
+  retrieve_evidence: '在医学知识库中检索与问题直接相关的指南或规范条文；短追问会结合最近已通过的上文补全检索。',
+  boundary_gate: '检查患者身份与知识库证据是否充分；未通过时阻断具体临床建议的生成，并停止后续步骤。',
+  generation: '仅在证据门禁通过后，按四段式结构受约束生成待医生审核的草案；只使用本次工具返回的患者档案与知识库原文。',
+  evaluation: '对草案逐项执行 5 项确定性质量与安全规则，按权重给出可信度评分；关键安全项未通过一票否决。',
+  human_review: '草案通过评估后进入人工复核：医生核对患者身份、证据、过敏禁忌与建议内容；最终确认前不会写入病历。',
+  ehr_write: '仅在医生点击确认、且审核任务仍处于待审核状态时写入电子病历，并记录确认医生。',
+  notify: '按医生在审核时选择的渠道发送审核通知（医生邮箱 / 站内消息），并如实展示各渠道送达状态。',
+}
+
+const STEP_STATUS_TEXT: Record<WorkflowStep['status'], string> = {
+  pending: '未开始',
+  active: '执行中',
+  done: '已完成',
+  blocked: '已阻断',
+  waiting: '等待医生审核',
+  skipped: '未执行',
+  warning: '已完成 · 有提醒',
+}
 
 const isStreaming = computed(() => props.state === 'streaming')
 const renderedAnswer = computed(() => renderMarkdown(props.answer))
@@ -121,8 +152,72 @@ const blockedIssues = computed<string[]>(() => {
   return [boundary.message]
 })
 
+const selectedStep = computed<WorkflowStep | null>(
+  () => props.workflowSteps.find((step) => step.key === selectedStepKey.value) ?? null,
+)
+const selectedActivities = computed(() =>
+  props.stepActivities.filter((item) => item.step === selectedStepKey.value),
+)
+const activityTotalPages = computed(() =>
+  Math.max(1, Math.ceil(selectedActivities.value.length / ACTIVITY_PAGE_SIZE)),
+)
+const pagedActivities = computed(() => {
+  const start = (activityPage.value - 1) * ACTIVITY_PAGE_SIZE
+  return selectedActivities.value.slice(start, start + ACTIVITY_PAGE_SIZE)
+})
+const doneCount = computed(
+  () =>
+    props.workflowSteps.filter((step) => step.status === 'done' || step.status === 'warning')
+      .length,
+)
+const progressLabel = computed(() => {
+  const total = props.workflowSteps.length
+  if (props.workflowSteps.some((step) => step.status === 'blocked')) {
+    return `已阻断 · ${doneCount.value} / ${total} 步完成`
+  }
+  if (props.workflowSteps.some((step) => step.status === 'waiting')) {
+    return `${doneCount.value} / ${total} 步完成 · 等待医生审核`
+  }
+  if (isStreaming.value) return `执行中 · ${doneCount.value} / ${total} 步完成`
+  return `${doneCount.value} / ${total} 步完成`
+})
+
+function toggleStep(key: string) {
+  selectedStepKey.value = selectedStepKey.value === key ? null : key
+}
+
+function statusText(status: WorkflowStep['status']): string {
+  return STEP_STATUS_TEXT[status] ?? status
+}
+
+function stepIndex(step: WorkflowStep): string {
+  return String(
+    props.workflowSteps.findIndex((item) => item.key === step.key) + 1,
+  ).padStart(2, '0')
+}
+
+function stepPurpose(step: WorkflowStep): string {
+  return STEP_PURPOSE[step.key] ?? '该步骤的执行说明暂未提供。'
+}
+
+function emptyDetailText(step: WorkflowStep): string {
+  const index = props.workflowSteps.findIndex((item) => item.key === step.key)
+  const blockedIndex = props.workflowSteps.findIndex((item) => item.status === 'blocked')
+  if (step.status === 'pending') {
+    if (blockedIndex !== -1 && index > blockedIndex) {
+      return '前序步骤已阻断，本步骤未执行，因此没有执行记录。'
+    }
+    return '该步骤尚未执行，暂无执行记录。'
+  }
+  if (step.status === 'skipped') return '本次流程未执行该步骤，因此没有执行记录。'
+  if (step.status === 'waiting') return '正在等待医生审核确认，尚未产生新的执行记录。'
+  return '该步骤暂无执行记录。'
+}
+
 function workflowLabel(step: WorkflowStep): string {
   if (step.status !== 'skipped') return step.label
+  if (step.key === 'generation') return '未生成诊断建议草案'
+  if (step.key === 'evaluation') return '未进入质量与安全评估'
   if (step.key === 'human_review') return '未进入病历审核'
   if (step.key === 'ehr_write') return '未写入电子病历'
   if (step.key === 'notify') return '未发送通知'
@@ -176,6 +271,29 @@ watch(
     scrollToBottom()
   },
 )
+
+watch(
+  () => props.state,
+  (state, previous) => {
+    if (state === 'idle' || (state === 'streaming' && previous !== 'streaming')) {
+      selectedStepKey.value = null
+      activityPage.value = 1
+    }
+  },
+)
+
+watch(selectedStepKey, () => {
+  activityPage.value = 1
+})
+
+watch(activityTotalPages, (total) => {
+  if (activityPage.value > total) activityPage.value = total
+})
+
+function changeActivityPage(target: number) {
+  if (target < 1 || target > activityTotalPages.value) return
+  activityPage.value = target
+}
 
 function fallbackCopy(text: string): boolean {
   const textarea = document.createElement('textarea')
@@ -254,6 +372,115 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
       </div>
     </header>
 
+    <section
+      v-if="state !== 'idle' && workflowSteps.length > 0"
+      class="workflow-dock"
+      aria-label="任务编排进度"
+    >
+      <div class="workflow-heading">
+        <span class="workflow-heading-title">
+          <Workflow :size="15" aria-hidden="true" />
+          任务编排
+          <span
+            class="workflow-progress-pill"
+            :class="{ 'is-blocked': workflowSteps.some((step) => step.status === 'blocked') }"
+          >
+            {{ progressLabel }}
+          </span>
+        </span>
+        <small class="workflow-hint">固定显示 · 点击任一步骤查看执行明细</small>
+      </div>
+
+      <ol class="workflow-list">
+        <li v-for="(step, index) in workflowSteps" :key="step.key">
+          <button
+            type="button"
+            class="workflow-step"
+            :class="[`is-${step.status}`, { 'is-selected': selectedStepKey === step.key }]"
+            :aria-expanded="selectedStepKey === step.key"
+            :aria-controls="`workflow-detail-${step.key}`"
+            @click="toggleStep(step.key)"
+          >
+            <span class="workflow-node" aria-hidden="true">
+              <LoaderCircle v-if="step.status === 'active'" class="spin" :size="12" />
+              <CircleCheck v-else-if="step.status === 'done'" :size="12" />
+              <CircleAlert
+                v-else-if="step.status === 'blocked' || step.status === 'warning'"
+                :size="12"
+              />
+              <span v-else>{{ index + 1 }}</span>
+            </span>
+            <span class="workflow-label">{{ workflowLabel(step) }}</span>
+            <ChevronDown
+              class="workflow-caret"
+              :class="{ 'is-open': selectedStepKey === step.key }"
+              :size="12"
+              aria-hidden="true"
+            />
+          </button>
+        </li>
+      </ol>
+
+      <Transition name="workflow-detail">
+        <div
+          v-if="selectedStep"
+          :id="`workflow-detail-${selectedStep.key}`"
+          class="workflow-detail"
+          role="region"
+          :aria-label="`${workflowLabel(selectedStep)} 执行明细`"
+        >
+          <header class="workflow-detail-head">
+            <span class="workflow-detail-index" aria-hidden="true">{{ stepIndex(selectedStep) }}</span>
+            <div class="workflow-detail-title">
+              <strong>{{ workflowLabel(selectedStep) }}</strong>
+              <span class="workflow-detail-status" :class="`is-${selectedStep.status}`">
+                {{ statusText(selectedStep.status) }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="workflow-detail-close"
+              aria-label="收起执行明细"
+              @click="selectedStepKey = null"
+            >
+              <X :size="15" aria-hidden="true" />
+            </button>
+          </header>
+          <p class="workflow-detail-purpose">{{ stepPurpose(selectedStep) }}</p>
+
+          <template v-if="selectedActivities.length > 0">
+            <ol class="activity-list" :aria-label="`${workflowLabel(selectedStep)} 执行记录`">
+              <li
+                v-for="item in pagedActivities"
+                :key="item.id"
+                class="activity-item"
+                :class="`is-${item.tone}`"
+              >
+                <span class="activity-dot" aria-hidden="true"></span>
+                <div class="activity-copy">
+                  <div class="activity-title-row">
+                    <strong>{{ item.title }}</strong>
+                    <time>{{ item.time }}</time>
+                  </div>
+                  <p v-if="item.detail">{{ item.detail }}</p>
+                </div>
+              </li>
+            </ol>
+            <PaginationBar
+              v-if="activityTotalPages > 1"
+              class="activity-pagination"
+              :page="activityPage"
+              :total-pages="activityTotalPages"
+              :total-items="selectedActivities.length"
+              unit="条执行记录"
+              @change="changeActivityPage"
+            />
+          </template>
+          <p v-else class="workflow-detail-empty">{{ emptyDetailText(selectedStep) }}</p>
+        </div>
+      </Transition>
+    </section>
+
     <div ref="bodyRef" class="report-body" @scroll="onScroll">
       <div v-if="state === 'idle'" class="report-idle">
         <div class="idle-illustration" aria-hidden="true">
@@ -285,35 +512,6 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
       </div>
 
       <template v-else>
-        <section v-if="workflowSteps.length > 0" class="workflow-panel" aria-label="任务编排进度">
-          <div class="workflow-heading">
-            <span class="workflow-heading-title">
-              <Workflow :size="15" aria-hidden="true" />
-              任务编排
-            </span>
-            <small>证据门禁 · 人工审核 · 通知闭环</small>
-          </div>
-          <ol class="workflow-list">
-            <li
-              v-for="(step, index) in workflowSteps"
-              :key="step.key"
-              class="workflow-step"
-              :class="`is-${step.status}`"
-            >
-              <span class="workflow-node" aria-hidden="true">
-                <LoaderCircle v-if="step.status === 'active'" class="spin" :size="12" />
-                <CircleCheck v-else-if="step.status === 'done'" :size="12" />
-                <CircleAlert
-                  v-else-if="step.status === 'blocked' || step.status === 'warning'"
-                  :size="12"
-                />
-                <span v-else>{{ index + 1 }}</span>
-              </span>
-              <span class="workflow-label">{{ workflowLabel(step) }}</span>
-            </li>
-          </ol>
-        </section>
-
         <div v-if="displayTools.length > 0" class="tool-trace" aria-label="检索进度">
           <div
             v-for="tool in displayTools"
@@ -579,8 +777,8 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
   flex-direction: column;
   gap: 20px;
   flex: 1;
-  min-height: 540px;
-  max-height: min(78vh, 980px);
+  min-height: 480px;
+  max-height: min(62vh, 820px);
   padding: 24px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -731,26 +929,33 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
   line-height: 1.45;
 }
 
-.workflow-panel {
-  padding: 12px 13px 13px;
-  border: 1px solid rgba(27, 102, 86, 0.12);
-  border-radius: 14px;
-  background: rgba(255, 255, 252, 0.78);
-  box-shadow: 0 5px 16px rgba(24, 68, 58, 0.035);
+/* The dock lives outside .report-body, so it never scrolls with the draft. */
+.workflow-dock {
+  position: relative;
+  z-index: 3;
+  flex: 0 0 auto;
+  padding: 12px 16px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background:
+    radial-gradient(circle at 100% 0%, rgba(226, 241, 233, 0.72), transparent 42%),
+    #fcfdf9;
+  box-shadow: 0 8px 18px rgba(20, 61, 51, 0.045);
 }
 
 .workflow-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
   margin-bottom: 9px;
 }
 
 .workflow-heading-title {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 5px 7px;
   color: var(--ink);
   font-size: 11.5px;
   font-weight: 750;
@@ -760,7 +965,23 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
   color: var(--brand);
 }
 
-.workflow-heading small {
+.workflow-progress-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--brand-wash);
+  color: var(--brand-strong);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+
+.workflow-progress-pill.is-blocked {
+  background: #fbe9e2;
+  color: #a03c2e;
+}
+
+.workflow-heading small.workflow-hint {
   color: var(--muted);
   font-size: 9.5px;
 }
@@ -774,7 +995,12 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
   list-style: none;
 }
 
+.workflow-list > li {
+  min-width: 0;
+}
+
 .workflow-step {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -784,8 +1010,27 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
   border-radius: 9px;
   background: #f5f8f4;
   color: var(--muted);
+  font: inherit;
   font-size: 10px;
   line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.workflow-step:hover {
+  border-color: rgba(13, 107, 91, 0.28);
+  box-shadow: 0 2px 8px rgba(17, 63, 52, 0.07);
+}
+
+.workflow-step.is-selected {
+  border-color: rgba(13, 107, 91, 0.42);
+  box-shadow:
+    0 0 0 2px rgba(13, 107, 91, 0.09),
+    0 3px 10px rgba(17, 63, 52, 0.08);
 }
 
 .workflow-node {
@@ -804,10 +1049,22 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
 }
 
 .workflow-label {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.workflow-caret {
+  flex: 0 0 auto;
+  opacity: 0.45;
+  transition: transform 150ms ease;
+}
+
+.workflow-caret.is-open {
+  transform: rotate(180deg);
+  opacity: 0.8;
 }
 
 .workflow-step.is-active {
@@ -874,6 +1131,231 @@ onBeforeUnmount(() => window.clearTimeout(copyTimer))
 .workflow-step.is-skipped {
   background: #f4f5f1;
   color: #7f8d87;
+}
+
+.workflow-detail {
+  margin-top: 10px;
+  padding: 12px 13px 12px;
+  border: 1px solid rgba(16, 105, 87, 0.16);
+  border-radius: 13px;
+  background: #fffefa;
+  box-shadow: 0 8px 20px rgba(19, 61, 51, 0.06);
+}
+
+.workflow-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workflow-detail-index {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--brand-wash);
+  color: var(--brand-strong);
+  font-family: var(--font-serif);
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.workflow-detail-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.workflow-detail-title strong {
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 750;
+}
+
+.workflow-detail-status {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eef2ee;
+  color: var(--muted-strong);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.6;
+}
+
+.workflow-detail-status.is-done {
+  background: #e6f3ec;
+  color: #246c5c;
+}
+
+.workflow-detail-status.is-active {
+  background: #e2f2ec;
+  color: var(--brand-strong);
+}
+
+.workflow-detail-status.is-waiting,
+.workflow-detail-status.is-warning {
+  background: #fbf1df;
+  color: #855f29;
+}
+
+.workflow-detail-status.is-blocked {
+  background: #fbe7e1;
+  color: #9e4434;
+}
+
+.workflow-detail-close {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.workflow-detail-close:hover {
+  background: #eef4ef;
+  color: var(--ink);
+}
+
+.workflow-detail-purpose {
+  margin: 7px 0 0;
+  color: var(--muted-strong);
+  font-size: 10.5px;
+  line-height: 1.65;
+}
+
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 10px 0 0;
+  padding: 9px 0 0;
+  border-top: 1px dashed var(--line);
+  list-style: none;
+}
+
+.activity-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: #fbfcf8;
+}
+
+.activity-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #93a79f;
+}
+
+.activity-item.is-done .activity-dot {
+  background: #2a9478;
+}
+
+.activity-item.is-blocked {
+  border-color: rgba(190, 85, 66, 0.18);
+  background: #fdf4f0;
+}
+
+.activity-item.is-blocked .activity-dot {
+  background: #bd5948;
+}
+
+.activity-item.is-warning {
+  border-color: rgba(190, 137, 63, 0.2);
+  background: #fdf8ef;
+}
+
+.activity-item.is-warning .activity-dot {
+  background: #c48a43;
+}
+
+.activity-item.is-active .activity-dot {
+  background: #1e8e76;
+  box-shadow: 0 0 0 3px rgba(30, 142, 118, 0.14);
+  animation: pulse-dot 1.25s ease-in-out infinite;
+}
+
+.activity-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.activity-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.activity-title-row strong {
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1.5;
+}
+
+.activity-title-row time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-copy p {
+  margin: 2px 0 0;
+  color: var(--muted-strong);
+  font-size: 10.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.activity-item.is-blocked .activity-copy p {
+  color: #8b473b;
+}
+
+.workflow-detail-empty {
+  margin: 9px 0 0;
+  padding: 9px 10px;
+  border: 1px dashed #d6e0d9;
+  border-radius: 10px;
+  background: #fafbf7;
+  color: var(--muted-strong);
+  font-size: 10.5px;
+  line-height: 1.65;
+}
+
+.activity-pagination {
+  margin-top: 9px !important;
+  padding-top: 8px !important;
+}
+
+.workflow-detail-enter-active,
+.workflow-detail-leave-active {
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+}
+
+.workflow-detail-enter-from,
+.workflow-detail-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .tool-trace {

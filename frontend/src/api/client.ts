@@ -6,6 +6,8 @@ import type {
   DiagnosisRecordsResponse,
   HealthResponse,
   PatientSearchResponse,
+  ReviewTaskFilter,
+  ReviewTaskHistoryResponse,
   StreamEvent,
 } from '../types'
 
@@ -159,6 +161,23 @@ export async function searchDiagnosisRecords(
   return request<DiagnosisRecordsResponse>(
     `/api/diagnoses/search?${params.toString()}`,
   )
+}
+
+export async function getReviewTasks(
+  doctorId: string | null,
+  options: {
+    status?: ReviewTaskFilter
+    page?: number
+    pageSize?: number
+  } = {},
+): Promise<ReviewTaskHistoryResponse> {
+  const params = new URLSearchParams({
+    status: options.status ?? 'all',
+    page: String(options.page ?? 1),
+    page_size: String(options.pageSize ?? 5),
+  })
+  if (doctorId) params.set('doctor_id', doctorId)
+  return request<ReviewTaskHistoryResponse>(`/api/diagnoses/tasks?${params.toString()}`)
 }
 
 export async function confirmDiagnosis(

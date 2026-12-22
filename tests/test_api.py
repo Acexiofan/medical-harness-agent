@@ -1233,6 +1233,220 @@ class MedicalApiTests(unittest.TestCase):
         self.assertEqual(events[-1]["code"], "llm_not_configured")
         self.assertNotIn("DEEPSEEK_API_KEY", events[-1]["message"])
 
+    def test_review_task_history_is_paginated_filtered_and_doctor_scoped(self):
+        statuses = [
+            "awaiting_review",
+            "written",
+            "blocked_by_evidence",
+            "awaiting_review",
+            "written",
+            "blocked_by_evidence",
+            "awaiting_review",
+        ]
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            with conn:
+                for index, status_value in enumerate(statuses):
+                    doctor_id = "D001" if index < 6 else "D002"
+                    if status_value == "blocked_by_evidence":
+                        evaluation = {
+                            "score": 0.0,
+                            "pass": False,
+                            "blocked": True,
+                            "scoring": {
+                                "kind": "not_scored",
+                                "grade": "—",
+                                "grade_label": "未评分 · 已阻断",
+                            },
+                        }
+                    else:
+                        evaluation = {
+                            "score": 1.0,
+                            "pass": True,
+                            "scoring": {"grade": "A", "grade_label": "高可信"},
+                        }
+                    conn.execute(
+                        """
+                        INSERT INTO review_tasks (
+                            id, thread_id, doctor_id, patient_id, question, answer, status,
+                            can_write_ehr, evaluation_json, evidence_json, created_at,
+                            updated_at, written_record_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"task-history-{index}",
+                            f"thread-{index}",
+                            doctor_id,
+                            "P1001",
+                            f"分页任务问题 {index}：请结合患者 P1001 的病情给出建议。",
+                            DRAFT,
+                            status_value,
+                            int(status_value == "awaiting_review"),
+                            json.dumps(evaluation, ensure_ascii=False),
+                            "{}",
+                            f"2026-12-22 10:0{index}:00",
+                            f"2026-12-22 10:0{index}:00",
+                            7 if status_value == "written" else None,
+                        ),
+                    )
+
+        first = self.client.get(
+            "/api/diagnoses/tasks",
+            params={"doctor_id": "D001", "page": 1, "page_size": 4},
+        ).json()
+        self.assertEqual((first["total"], first["page"], first["total_pages"]), (6, 1, 2))
+        self.assertEqual(len(first["tasks"]), 4)
+        self.assertEqual(first["tasks"][0]["id"], "task-history-5", "newest task must come first")
+        self.assertEqual(first["counts"]["all"], 6)
+        self.assertEqual(first["status"], "all")
+        summary = first["tasks"][0]
+        self.assertEqual(summary["patient_name"], "张三")
+        self.assertEqual(summary["status_tone"], "blocked")
+        self.assertIsNone(summary["credibility"])
+        self.assertNotIn("answer", summary)
+        self.assertEqual(summary["question_length"], len(f"分页任务问题 5：请结合患者 P1001 的病情给出建议。"))
+        self.assertTrue(summary["question_preview"].startswith("分页任务问题 5"))
+
+        second = self.client.get(
+            "/api/diagnoses/tasks",
+            params={"doctor_id": "D001", "page": 2, "page_size": 4},
+        ).json()
+        self.assertEqual(len(second["tasks"]), 2)
+        self.assertEqual(second["page"], 2)
+        clamped = self.client.get(
+            "/api/diagnoses/tasks",
+            params={"doctor_id": "D001", "page": 99, "page_size": 4},
+        ).json()
+        self.assertEqual((clamped["page"], clamped["total_pages"]), (2, 2))
+
+        awaiting = self.client.get(
+            "/api/diagnoses/tasks",
+            params={"doctor_id": "D001", "status": "awaiting_review", "page_size": 1},
+        ).json()
+        self.assertEqual((awaiting["total"], awaiting["total_pages"]), (2, 2))
+        self.assertEqual(len(awaiting["tasks"]), 1)
+        self.assertEqual(awaiting["tasks"][0]["status_tone"], "waiting")
+        self.assertEqual(awaiting["counts"]["all"], 6)
+        self.assertEqual(awaiting["counts"]["awaiting_review"], 2)
+
+        written = self.client.get(
+            "/api/diagnoses/tasks",
+            params={"doctor_id": "D001", "status": "written"},
+        ).json()
+        self.assertEqual(written["total"], 2)
+        self.assertTrue(all(task["status_tone"] == "written" for task in written["tasks"]))
+        self.assertEqual(written["tasks"][0]["written_record_id"], 7)
+        self.assertEqual(written["tasks"][0]["credibility"]["score"], 100)
+        self.assertEqual(written["tasks"][0]["credibility"]["grade"], "A")
+        self.assertTrue(written["tasks"][0]["credibility"]["pass"])
+
+        blocked = self.client.get(
+            "/api/diagnoses/tasks",
+            params={"doctor_id": "D001", "status": "blocked"},
+        ).json()
+        self.assertEqual(blocked["total"], 2)
+        self.assertTrue(all(task["status_tone"] == "blocked" for task in blocked["tasks"]))
+        self.assertTrue(all(task["credibility"] is None for task in blocked["tasks"]))
+
+        other_doctor = self.client.get(
+            "/api/diagnoses/tasks", params={"doctor_id": "D002"}
+        ).json()
+        self.assertEqual((other_doctor["total"], other_doctor["tasks"][0]["id"]), (1, "task-history-6"))
+        everyone = self.client.get("/api/diagnoses/tasks").json()
+        self.assertEqual(everyone["total"], 7)
+
+        for params in (
+            {"page": 0},
+            {"page_size": 51},
+            {"status": "unknown"},
+        ):
+            invalid = self.client.get("/api/diagnoses/tasks", params=params)
+            self.assertEqual(invalid.status_code, 422, params)
+
+    def test_workflow_emits_step_activity_for_clickable_details(self):
+        events, _, _, _ = self.stream_task()
+        activities = [event for event in events if event["type"] == "step_activity"]
+        self.assertTrue(activities)
+        allowed_steps = {
+            "intake",
+            "verify_patient",
+            "retrieve_evidence",
+            "boundary_gate",
+            "generation",
+            "evaluation",
+            "human_review",
+            "ehr_write",
+            "notify",
+        }
+        for item in activities:
+            self.assertIn(item["step"], allowed_steps)
+            self.assertTrue(item["title"].strip())
+            self.assertIsInstance(item["detail"], str)
+            self.assertIn(item["status"], {"info", "done", "active", "blocked", "warning"})
+        self.assertTrue(
+            {"intake", "verify_patient", "retrieve_evidence", "boundary_gate", "generation", "evaluation", "human_review"}
+            <= {item["step"] for item in activities}
+        )
+        intake = next(item for item in activities if item["step"] == "intake")
+        self.assertIn("个字符", intake["detail"])
+        retrieval = [item for item in activities if item["step"] == "retrieve_evidence"]
+        self.assertTrue(any("检索词" in item["detail"] and "命中 2 条" in item["detail"] for item in retrieval))
+        self.assertTrue(any("2型糖尿病诊疗指南" in item["detail"] for item in retrieval))
+        evaluation_item = next(
+            item
+            for item in activities
+            if item["step"] == "evaluation" and "可信度评分" in item["title"]
+        )
+        self.assertIn("100 / 100", evaluation_item["title"])
+        self.assertIn("A 级", evaluation_item["title"])
+        boundary_item = next(item for item in activities if item["step"] == "boundary_gate")
+        self.assertEqual(boundary_item["status"], "done")
+
+    def test_blocked_workflows_record_gate_reasons_and_skip_downstream_steps(self):
+        events, _, _, _ = self.stream_task(
+            rag_plugin=FakeRagPlugin(results=[], status="not_found"),
+            llm=FakeLLM([first_pass(call_rag=True)]),
+        )
+        activities = [event for event in events if event["type"] == "step_activity"]
+        gate = next(item for item in activities if item["step"] == "boundary_gate")
+        self.assertEqual(gate["status"], "blocked")
+        self.assertIn("知识库未命中", gate["detail"])
+        last_steps = {
+            step["key"]: step["status"]
+            for step in [event for event in events if event["type"] == "workflow"][-1]["steps"]
+        }
+        for key in ("generation", "evaluation", "human_review", "ehr_write", "notify"):
+            self.assertEqual(last_steps[key], "skipped", key)
+        done = self.done_of(events)
+        scored = done["evaluation"]["scoring"]
+        self.assertEqual(scored["kind"], "not_scored")
+        self.assertTrue(scored["blocked"])
+        self.assertEqual(scored["max_points"], 100)
+        self.assertFalse(scored["pass"])
+
+    def test_failed_evaluation_activity_explains_veto_and_next_steps_are_skipped(self):
+        unsafe_draft = DRAFT.replace(
+            "- **禁用**：阿莫西林、哌拉西林等青霉素类药物。",
+            "- 推荐口服阿莫西林治疗。",
+        )
+        events, _, _, _ = self.stream_task(llm=FakeLLM([first_pass(), final_pass(unsafe_draft)]))
+        activities = [event for event in events if event["type"] == "step_activity"]
+        veto = next(
+            item
+            for item in activities
+            if item["step"] == "evaluation" and "可信度评分" in item["title"]
+        )
+        self.assertEqual(veto["status"], "blocked")
+        self.assertIn("0 / 100", veto["title"])
+        self.assertIn("D 级", veto["title"])
+        self.assertIn("一票否决", veto["detail"])
+        last_steps = {
+            step["key"]: step["status"]
+            for step in [event for event in events if event["type"] == "workflow"][-1]["steps"]
+        }
+        for key in ("human_review", "ehr_write", "notify"):
+            self.assertEqual(last_steps[key], "skipped", key)
+        self.assertEqual(last_steps["evaluation"], "blocked")
+
 
 class DummyEmbedder:
     def encode(self, text, normalize_embeddings=False):
@@ -1418,6 +1632,81 @@ class EvaluatorAndKnowledgeTests(unittest.TestCase):
         self.assertFalse(result["pass"])
         self.assertTrue(result["critical"])
         self.assertTrue(any("非当前患者" in issue for issue in result["issues"]))
+
+    def test_credibility_rubric_is_weighted_transparent_and_sums_to_100(self):
+        result = self.evaluate(DRAFT)
+        scoring = result["scoring"]
+        self.assertEqual(scoring["version"], "credibility-v2")
+        self.assertEqual(scoring["kind"], "deterministic_rule_compliance")
+        self.assertEqual((scoring["points"], scoring["max_points"]), (100, 100))
+        self.assertEqual((scoring["grade"], scoring["grade_label"]), ("A", "高可信"))
+        self.assertFalse(scoring["veto"])
+        self.assertTrue(scoring["pass"])
+        self.assertEqual(scoring["deductions"], [])
+        self.assertEqual(len(scoring["dimensions"]), 5)
+        self.assertEqual(sum(item["weight"] for item in scoring["dimensions"]), 100)
+        self.assertEqual(sum(item["earned"] for item in scoring["dimensions"]), 100)
+        self.assertEqual(
+            [item["weight"] for item in scoring["dimensions"]], [20, 25, 20, 25, 10]
+        )
+        self.assertTrue(all(item["passed"] and item["earned"] == item["weight"] for item in result["checks"]))
+        self.assertTrue(all(isinstance(item["critical"], bool) for item in result["checks"]))
+        self.assertEqual(
+            {item["label"] for item in scoring["dimensions"] if item["critical"]},
+            {"患者身份与档案一致", "过敏与用药禁忌", "写入权限边界清晰"},
+        )
+        self.assertIn("不代表诊断结论的正确率", scoring["disclaimer"])
+        self.assertIn("全部通过", scoring["headline"])
+
+    def test_missing_section_loses_its_rule_weight_and_lists_the_deduction(self):
+        result = self.evaluate(DRAFT.replace("## 用药与随访注意", "## 其他说明"))
+        self.assertEqual(result["score"], 0.75)
+        scoring = result["scoring"]
+        self.assertEqual((scoring["points"], scoring["max_points"]), (75, 100))
+        self.assertEqual(scoring["grade"], "C")
+        self.assertEqual(scoring["grade_label"], "可信度不足")
+        self.assertFalse(scoring["pass"])
+        structure = next(item for item in scoring["dimensions"] if item["key"] == "document_structure")
+        self.assertEqual((structure["earned"], structure["weight"], structure["passed"]), (0, 25, False))
+        self.assertIn("用药与随访注意", structure["detail"])
+        self.assertEqual(len(scoring["deductions"]), 1)
+        self.assertEqual(scoring["deductions"][0]["points"], 25)
+        self.assertIn("用药与随访注意", scoring["deductions"][0]["reason"])
+        self.assertIn("不可进入审核", scoring["headline"])
+
+    def test_fabricated_citation_loses_traceability_points_without_a_veto(self):
+        result = self.evaluate(DRAFT + "\n\n参考资料：【2026年虚构高血压用药指南】。")
+        self.assertFalse(result["pass"])
+        self.assertFalse(result["critical"])
+        self.assertEqual(result["score"], 0.8)
+        scoring = result["scoring"]
+        self.assertEqual((scoring["grade"], scoring["grade_label"]), ("B", "待修订"))
+        self.assertFalse(scoring["veto"])
+        self.assertEqual(scoring["points"], 80)
+        self.assertEqual(
+            [(item["key"], item["points"]) for item in scoring["deductions"]],
+            [("source_traceability", 20)],
+        )
+        source = next(item for item in scoring["dimensions"] if item["key"] == "source_traceability")
+        self.assertFalse(source["passed"])
+        self.assertIn("虚构高血压用药指南", source["detail"])
+
+    def test_critical_allergy_failure_vetoes_every_dimension(self):
+        unsafe = DRAFT.replace(
+            "- **禁用**：阿莫西林、哌拉西林等青霉素类药物。",
+            "- 推荐口服阿莫西林治疗。",
+        )
+        result = self.evaluate(unsafe)
+        scoring = result["scoring"]
+        self.assertTrue(result["critical"])
+        self.assertTrue(scoring["veto"])
+        self.assertEqual((scoring["points"], scoring["max_points"]), (0, 100))
+        self.assertEqual((scoring["grade"], scoring["grade_label"]), ("D", "不可信 · 已阻断"))
+        self.assertEqual(scoring["veto_reasons"], ["过敏与用药禁忌"])
+        self.assertTrue(all(item["earned"] == 0 for item in scoring["dimensions"]))
+        self.assertEqual(scoring["deductions"], [])
+        self.assertIn("一票否决", scoring["headline"])
+        self.assertIn("记 0 分", scoring["headline"])
 
     def test_knowledge_files_identify_current_sources_and_remove_old_simplifications(self):
         knowledge = BASE_DIR / "app" / "data" / "knowledge"
