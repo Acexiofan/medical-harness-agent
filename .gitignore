@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.npm-cache/
+frontend/.npm-cache/
+frontend/node_modules/
+.tmp-e2e/
+torchinductor_*/
+.pytest_cache/
+*.log
+app/data/patients.db
+app/data/patients.db-*
