@@ -61,6 +61,9 @@ assets_dir = FRONTEND_DIST_DIR / "assets"
 if assets_dir.is_dir():
     app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
 
+@app.get("/health", include_in_schema=False)
+def health():
+    return {"status": "ok"}
 
 @app.get("/", include_in_schema=False)
 def frontend_index():
