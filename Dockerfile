@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-lite.txt .
-RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-lite.txt
+RUN pip install --no-cache-dir -r requirements-lite.txt
 
 COPY . .
 
